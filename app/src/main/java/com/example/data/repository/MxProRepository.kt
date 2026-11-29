@@ -13,91 +13,55 @@ import com.example.data.model.Championship
 import com.example.data.model.Circuit
 import com.example.data.model.FanInteractionState
 import com.example.data.model.GlobalConfig
-import com.example.data.model.InviteDownloadCode
 import com.example.data.model.LapRecord
 import com.example.data.model.RiderAccount
 import com.example.data.model.RiderColorProfile
 import com.example.data.model.RoomState
-import com.example.data.remote.FirestoreDataSource
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
-import com.squareup.moshi.Moshi
+import com.example.data.remote.FirebaseRtdbClient
 import com.squareup.moshi.Types
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 class MxProRepository(
     context: Context,
-    val cloud: FirestoreDataSource
+    val rtdb: FirebaseRtdbClient = FirebaseRtdbClient()
 ) {
-    constructor(context: Context, db: FirebaseFirestore, auth: FirebaseAuth) : this(
-        context = context,
-        cloud = FirestoreDataSource(db, auth)
-    )
-
     private val dao = MxProDatabase.getInstance(context).cacheDao()
-    val moshi: Moshi get() = cloud.moshi
 
-    suspend fun syncClock(deviceId: String): Long = cloud.syncServerTimeOffset(deviceId)
-    fun syncedNowMs(): Long = cloud.syncedNowMs()
-    fun lastSyncRttMs(): Long = cloud.lastSyncRttMs
-    fun isOnline(): Boolean = cloud.isOnline
-    fun lastCloudError(): String? = cloud.lastNetworkError
-    fun isCurrentUserAdmin(): Boolean = cloud.isCurrentUserAdmin()
-
-    fun observeRoomDoc(circuitId: String): Flow<RoomState?> = cloud.observeRoomDoc(circuitId)
-    fun observeActiveRiders(circuitId: String): Flow<Map<String, ActiveRoomRider>> = cloud.observeActiveRiders(circuitId)
-    fun observeAntennas(circuitId: String): Flow<Map<String, AntennaConfig>> = cloud.observeAntennas(circuitId)
-    fun observeLaps(circuitId: String): Flow<List<LapRecord>> = cloud.observeLaps(circuitId)
-    fun observeFanInteraction(circuitId: String): Flow<FanInteractionState> = cloud.observeFanInteraction(circuitId)
-
-    suspend fun ensureUserProfile(displayName: String, email: String?): Result<Unit> =
-        cloud.ensureUserProfile(displayName, email)
-
-    suspend fun recordVisitTelemetry(visitCount: Int, lastVisits: List<String>): Result<Unit> =
-        cloud.recordVisitTelemetry(visitCount, lastVisits)
-
-    suspend fun saveInviteCode(entry: InviteDownloadCode): Result<Unit> =
-        cloud.saveInviteCode(entry)
-
-    suspend fun deleteInviteCode(code: String): Result<Unit> =
-        cloud.deleteInviteCode(code)
-
-    suspend fun redeemInviteCode(rawCode: String): Result<InviteDownloadCode?> =
-        cloud.fetchAndRedeemInviteCode(rawCode)
-
-    fun parseAntennaConfigFromLanJson(circuitId: String, key: String, obj: JSONObject): AntennaConfig =
-        cloud.parseAntennaConfigFromLanJson(circuitId, key, obj)
+    suspend fun syncClock(deviceId: String): Long = rtdb.syncServerTimeOffset(deviceId)
+    fun syncedNowMs(): Long = rtdb.syncedNowMs()
+    fun lastSyncRttMs(): Long = rtdb.lastSyncRttMs
+    fun isOnline(): Boolean = rtdb.isOnline
+    fun lastRtdbError(): String? = rtdb.lastNetworkError
+    fun observeRoomEvents(circuitId: String) = rtdb.observePathEvents("rooms/$circuitId")
+    fun observeAntennaEvents(circuitId: String) = rtdb.observePathEvents("antennas/$circuitId")
 
     suspend fun flushPendingLaps() {
         val pending = dao.getPendingLaps()
-        val adapter = moshi.adapter(LapRecord::class.java)
+        val adapter = rtdb.moshi.adapter(LapRecord::class.java)
         for (item in pending) {
             val lap = adapter.fromJson(item.jsonPayload) ?: continue
-            if (cloud.pushLap(lap).isSuccess) {
+            if (rtdb.pushLap(lap)) {
                 dao.removePendingLap(item.lapId)
             }
         }
     }
 
     suspend fun getCircuits(): List<Circuit> {
-        val remote = cloud.fetchCircuits()
-        if (cloud.isOnline) {
+        val remote = rtdb.fetchCircuits()
+        if (rtdb.isOnline) {
             saveListCache("circuits", remote)
             return remote
         }
         return loadListCache<Circuit>("circuits").ifEmpty { listOf(Circuit()) }
     }
 
-    suspend fun saveCircuit(circuit: Circuit, officialCodeUsed: String? = null): Boolean =
-        cloud.saveCircuit(circuit, officialCodeUsed).isSuccess
+    suspend fun saveCircuit(circuit: Circuit): Boolean = rtdb.saveCircuit(circuit)
 
     suspend fun getGlobalConfig(): GlobalConfig {
-        val remote = cloud.fetchGlobalConfig()
+        val remote = rtdb.fetchGlobalConfig()
         val cached = loadObjectCache<GlobalConfig>("global_config")
-        if (remote != null && cloud.isOnline) {
+        if (remote != null && rtdb.isOnline) {
             val merged = if (cached != null && cached.visitCount > remote.visitCount) {
                 remote.copy(
                     visitCount = cached.visitCount,
@@ -114,42 +78,48 @@ class MxProRepository(
 
     suspend fun saveGlobalConfig(config: GlobalConfig): Boolean {
         saveObjectCache("global_config", config)
-        return cloud.saveGlobalConfig(config).isSuccess
+        return rtdb.saveGlobalConfig(config)
     }
 
     suspend fun getCachedRiders(): List<RiderAccount> = loadListCache("riders")
 
     suspend fun getRiders(): List<RiderAccount> {
-        val remote = cloud.fetchRiders()
+        val remote = rtdb.fetchRiders()
         val cached = loadListCache<RiderAccount>("riders")
-        if (cloud.isOnline) {
-            saveListCache("riders", remote)
-            return remote
+        if (rtdb.isOnline) {
+            // Merge any cached accounts that haven't pushed yet if offline created
+            val merged = if (remote.isEmpty() && cached.isNotEmpty()) {
+                cached.also { list -> list.forEach { rtdb.saveRider(it) } }
+            } else {
+                saveListCache("riders", remote)
+                remote
+            }
+            return merged
         }
         return cached
     }
 
     suspend fun getRider(riderId: String): RiderAccount? =
-        cloud.fetchRider(riderId) ?: loadListCache<RiderAccount>("riders").firstOrNull { it.id == riderId }
+        rtdb.fetchRider(riderId) ?: loadListCache<RiderAccount>("riders").firstOrNull { it.id == riderId }
 
     suspend fun saveRider(rider: RiderAccount): Boolean {
         val current = loadListCache<RiderAccount>("riders").toMutableList()
         current.removeAll { it.id == rider.id }
         current.add(rider)
         saveListCache("riders", current)
-        return cloud.saveRider(rider).isSuccess
+        return rtdb.saveRider(rider)
     }
 
     suspend fun deleteRider(riderId: String): Boolean {
         val current = loadListCache<RiderAccount>("riders").toMutableList()
         current.removeAll { it.id == riderId }
         saveListCache("riders", current)
-        return cloud.deleteRider(riderId).isSuccess
+        return rtdb.deleteRider(riderId)
     }
 
     suspend fun getAllBikes(): List<BikeSetup> {
-        val remote = cloud.fetchAllBikes()
-        if (cloud.isOnline) {
+        val remote = rtdb.fetchAllBikes()
+        if (rtdb.isOnline) {
             saveListCache("bikes", remote)
             return remote
         }
@@ -157,7 +127,7 @@ class MxProRepository(
     }
 
     suspend fun saveBike(bike: BikeSetup): Boolean {
-        val ok = cloud.saveBike(bike).isSuccess
+        val ok = rtdb.saveBike(bike)
         val current = loadListCache<BikeSetup>("bikes").toMutableList()
         current.removeAll { it.id == bike.id }
         current.add(bike)
@@ -169,13 +139,13 @@ class MxProRepository(
         val current = loadListCache<BikeSetup>("bikes").toMutableList()
         current.removeAll { it.id == bikeId }
         saveListCache("bikes", current)
-        return cloud.deleteBike(bikeId).isSuccess
+        return rtdb.deleteBike(bikeId)
     }
 
     suspend fun getRoom(circuitId: String): RoomState {
-        val remote = cloud.fetchRoom(circuitId)
+        val remote = rtdb.fetchRoom(circuitId)
         val cached = loadObjectCache<RoomState>("room_$circuitId")
-        if (cloud.isOnline) {
+        if (rtdb.isOnline) {
             if (cached != null && cached.updatedAtMs > remote.updatedAtMs) {
                 return cached
             }
@@ -187,17 +157,17 @@ class MxProRepository(
 
     suspend fun saveRoom(room: RoomState): Boolean {
         saveObjectCache("room_${room.circuitId}", room)
-        return cloud.saveRoom(room).isSuccess
+        return rtdb.saveRoom(room)
     }
 
     suspend fun upsertRoomRider(circuitId: String, rider: ActiveRoomRider): Boolean {
         val cached = loadObjectCache<RoomState>("room_$circuitId") ?: RoomState(circuitId = circuitId)
         val merged = cached.copy(
             activeRiders = cached.activeRiders + (rider.riderId to rider),
-            updatedAtMs = maxOf(cached.updatedAtMs, cloud.syncedNowMs())
+            updatedAtMs = maxOf(cached.updatedAtMs, rtdb.syncedNowMs())
         )
         saveObjectCache("room_$circuitId", merged)
-        return cloud.upsertRoomRider(circuitId, rider).isSuccess
+        return rtdb.upsertRoomRider(circuitId, rider)
     }
 
     suspend fun deleteRoomRider(circuitId: String, riderId: String): Boolean {
@@ -207,16 +177,16 @@ class MxProRepository(
                 "room_$circuitId",
                 cached.copy(
                     activeRiders = cached.activeRiders - riderId,
-                    updatedAtMs = maxOf(cached.updatedAtMs, cloud.syncedNowMs())
+                    updatedAtMs = maxOf(cached.updatedAtMs, rtdb.syncedNowMs())
                 )
             )
         }
-        return cloud.deleteRoomRider(circuitId, riderId).isSuccess
+        return rtdb.deleteRoomRider(circuitId, riderId)
     }
 
     suspend fun getCircuitLaps(circuitId: String): List<LapRecord> {
-        val remote = cloud.fetchCircuitLaps(circuitId)
-        if (cloud.isOnline) {
+        val remote = rtdb.fetchCircuitLaps(circuitId)
+        if (rtdb.isOnline) {
             saveListCache("laps_$circuitId", remote)
             return remote
         }
@@ -228,9 +198,9 @@ class MxProRepository(
         localList.add(0, lap)
         saveListCache("laps_${lap.circuitId}", localList)
 
-        val ok = cloud.pushLap(lap).isSuccess
+        val ok = rtdb.pushLap(lap)
         if (!ok) {
-            val json = moshi.adapter(LapRecord::class.java).toJson(lap)
+            val json = rtdb.moshi.adapter(LapRecord::class.java).toJson(lap)
             dao.enqueuePendingLap(
                 PendingLapEntity(
                     lapId = lap.id,
@@ -245,58 +215,54 @@ class MxProRepository(
 
     suspend fun clearCircuitLaps(circuitId: String): Boolean {
         saveListCache<LapRecord>("laps_$circuitId", emptyList())
-        return cloud.clearCircuitRoomLaps(circuitId).isSuccess
+        return rtdb.clearCircuitRoomLaps(circuitId)
     }
 
     suspend fun getAntennas(circuitId: String): Map<String, AntennaConfig> =
-        cloud.fetchAntennas(circuitId)
+        rtdb.fetchAntennas(circuitId)
 
-    suspend fun getAllCircuitAntennas(circuitIds: List<String>): Map<String, Map<String, AntennaConfig>> =
-        cloud.fetchAllCircuitAntennas(circuitIds)
+    suspend fun getAllCircuitAntennas(): Map<String, Map<String, AntennaConfig>> =
+        rtdb.fetchAllCircuitAntennas()
 
     suspend fun saveAntennaConfig(config: AntennaConfig): Boolean =
-        cloud.saveAntennaConfig(config).isSuccess
+        rtdb.saveAntennaConfig(config)
 
-    suspend fun patchAntennaTelemetry(
-        circuitId: String,
-        antennaId: String,
-        patchFields: Map<String, Any?>,
-        fallbackConfig: AntennaConfig? = null
-    ): Boolean = cloud.patchAntennaTelemetry(circuitId, antennaId, patchFields, fallbackConfig).isSuccess
+    suspend fun patchAntennaTelemetry(circuitId: String, antennaId: String, patchJson: String): Boolean =
+        rtdb.patchAntennaTelemetry(circuitId, antennaId, patchJson)
 
     suspend fun getColorProfiles(circuitId: String): List<RiderColorProfile> =
-        cloud.fetchColorProfiles(circuitId)
+        rtdb.fetchColorProfiles(circuitId)
 
     suspend fun saveColorProfile(circuitId: String, profile: RiderColorProfile): Boolean =
-        cloud.saveColorProfile(circuitId, profile).isSuccess
+        rtdb.saveColorProfile(circuitId, profile)
 
     suspend fun deleteColorProfile(circuitId: String, riderId: String): Boolean =
-        cloud.deleteColorProfile(circuitId, riderId).isSuccess
+        rtdb.deleteColorProfile(circuitId, riderId)
 
     suspend fun getCapturedPasses(circuitId: String): List<CapturedPassSample> =
-        cloud.fetchCapturedPasses(circuitId)
+        rtdb.fetchCapturedPasses(circuitId)
 
     suspend fun pushCapturedPass(circuitId: String, capture: CapturedPassSample): Boolean =
-        cloud.pushCapturedPass(circuitId, capture).isSuccess
+        rtdb.pushCapturedPass(circuitId, capture)
 
     suspend fun getChampionships(circuitId: String): List<Championship> =
-        cloud.fetchChampionships(circuitId)
+        rtdb.fetchChampionships(circuitId)
 
     suspend fun saveChampionship(champ: Championship): Boolean =
-        cloud.saveChampionship(champ).isSuccess
+        rtdb.saveChampionship(champ)
 
     suspend fun getFanInteraction(circuitId: String): FanInteractionState =
-        cloud.fetchFanInteraction(circuitId)
+        rtdb.fetchFanInteraction(circuitId)
 
     suspend fun saveFanInteraction(circuitId: String, state: FanInteractionState): Boolean =
-        cloud.saveFanInteraction(circuitId, state).isSuccess
+        rtdb.saveFanInteraction(circuitId, state)
 
-    suspend fun getReports(): List<AppReport> = cloud.fetchReports()
-    suspend fun submitReport(report: AppReport): Boolean = cloud.submitReport(report).isSuccess
+    suspend fun getReports(): List<AppReport> = rtdb.fetchReports()
+    suspend fun submitReport(report: AppReport): Boolean = rtdb.submitReport(report)
 
     private suspend inline fun <reified T> saveObjectCache(key: String, value: T) =
         withContext(Dispatchers.IO) {
-            val json = moshi.adapter(T::class.java).toJson(value)
+            val json = rtdb.moshi.adapter(T::class.java).toJson(value)
             dao.putCache(CachedJsonEntity(key, json, System.currentTimeMillis()))
         }
 
@@ -304,7 +270,7 @@ class MxProRepository(
         withContext(Dispatchers.IO) {
             val cached = dao.getCache(key) ?: return@withContext null
             try {
-                moshi.adapter(T::class.java).lenient().fromJson(cached.jsonPayload)
+                rtdb.moshi.adapter(T::class.java).lenient().fromJson(cached.jsonPayload)
             } catch (_: Exception) {
                 null
             }
@@ -313,7 +279,7 @@ class MxProRepository(
     private suspend inline fun <reified T> saveListCache(key: String, list: List<T>) =
         withContext(Dispatchers.IO) {
             val type = Types.newParameterizedType(List::class.java, T::class.java)
-            val json = moshi.adapter<List<T>>(type).toJson(list)
+            val json = rtdb.moshi.adapter<List<T>>(type).toJson(list)
             dao.putCache(CachedJsonEntity(key, json, System.currentTimeMillis()))
         }
 
@@ -322,7 +288,7 @@ class MxProRepository(
             val cached = dao.getCache(key) ?: return@withContext emptyList()
             try {
                 val type = Types.newParameterizedType(List::class.java, T::class.java)
-                moshi.adapter<List<T>>(type).fromJson(cached.jsonPayload) ?: emptyList()
+                rtdb.moshi.adapter<List<T>>(type).fromJson(cached.jsonPayload) ?: emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
